@@ -18,6 +18,11 @@ data/
 logs/
 modal_results/
 sessions/
+checkpoints/
+.claude/
+*.pt
+*.npz
+visualizations/sample/*.pkl
 
 # Large per-pair visualization output (regenerate via script)
 visualizations/all_pairs/
@@ -30,6 +35,3 @@ visualizations/all_pairs/
 *.synctex.gz
 *.fdb_latexmk
 *.fls
-
-# Agent state
-.claude/
