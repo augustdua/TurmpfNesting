@@ -4,6 +4,28 @@ End-to-end pipeline for learning to reassemble 2D Voronoi-partitioned jigsaw
 puzzles from scattered pieces, using a bidirectional transformer encoder with
 either a pairwise adjacency head or a causal next-piece decoder.
 
+## Model solving puzzles (greedy inference)
+
+The model picks one piece at a time from a palette (bottom strip). The
+assembly on the left grows using the model's own picks — placed pieces
+appear in the correct ground-truth frame if-and-only-if the pick was a true
+neighbor of the already-placed region.
+
+| K = 7 | K = 6 | K = 10 |
+|---|---|---|
+| ![K=7 sample](visualizations/sample/next_piece_anim/sample_00_greedy.gif) | ![K=6 sample](visualizations/sample/next_piece_anim/sample_02_greedy.gif) | ![K=10 sample](visualizations/sample/next_piece_anim/sample_01_greedy.gif) |
+| 6/6 picks are valid neighbors | 5/5 picks are valid neighbors | 9/9 picks are valid neighbors |
+
+The top-left panel shows the assembly growing step by step; top-right shows
+the complete target; bottom strip shows all pieces in their scattered input
+poses (the picked piece is framed, placed pieces are faded).
+
+For a teacher-forced variant (where the assembly uses the ground-truth BFS
+order regardless of what the model picks — useful for seeing where the model
+would have disagreed with the specific BFS traversal used for supervision),
+see `visualizations/sample/next_piece_anim/sample_0X.gif`.
+
+
 ## What this repo contains
 
 - **Dataset generator** — produces K-piece Voronoi jigsaw puzzles from random

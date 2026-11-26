@@ -1,6 +1,22 @@
-# TurmpfNesting — Placement Network
+# TurmpfNesting — Placement Network + Jigsaw Reassembly
 
 > **Author:** August Dua · MSc Math, TUM (Candidate)
+
+Two projects live in this repo:
+
+1. **Placement Network** (below) — original work. A learned placement function for the (free-space, part) problem using a per-(pair, θ) U-Net.
+2. **[Jigsaw Reassembly](JIGSAW_README.md)** — newer work. A transformer encoder + autoregressive next-piece decoder that solves 2D Voronoi jigsaw puzzles. The model picks pieces one by one; every picked piece ends up adjacent to the growing assembly on test samples:
+
+   | | | |
+   |---|---|---|
+   | <img src="visualizations/sample/next_piece_anim/sample_00_greedy.gif" width="320"/> | <img src="visualizations/sample/next_piece_anim/sample_02_greedy.gif" width="320"/> | <img src="visualizations/sample/next_piece_anim/sample_01_greedy.gif" width="320"/> |
+   | K=7, 6/6 valid picks | K=6, 5/5 valid picks | K=10, 9/9 valid picks |
+
+   See **[JIGSAW_README.md](JIGSAW_README.md)** for architecture, training recipe, results, and references.
+
+---
+
+## Placement Network
 
 A learned placement function that, given a free-space polygon `F` and a part polygon `P`, returns a placement `(θ, x, y)` that maximizes a Shapely-defined reward. Trained on 22 000 (convex–convex + concave-fs / convex-part) pairs. Reaches **0.73 mean val recovery** with a single 3.13 M-parameter U-Net and one forward pass per rotation, pushed to near-1.0 with a small Shapely refinement step.
 
