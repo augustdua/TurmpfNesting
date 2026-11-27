@@ -5,12 +5,12 @@
 Two projects live in this repo:
 
 1. **Placement Network** (below) — original work. A learned placement function for the (free-space, part) problem using a per-(pair, θ) U-Net.
-2. **[Jigsaw Reassembly](JIGSAW_README.md)** — newer work. A transformer encoder + autoregressive next-piece decoder that solves 2D Voronoi jigsaw puzzles. The model picks pieces one by one; every picked piece ends up adjacent to the growing assembly on test samples:
+2. **[Jigsaw Reassembly](JIGSAW_README.md)** — newer work. A transformer encoder + super-part autoregression that solves 2D Voronoi jigsaw puzzles. No decoder: iteratively merge placed pieces into a super-part, score each remaining candidate against it, Procrustes-fit the winner. **35/35 = 100 % valid-neighbor picks** across 5 held-out puzzles.
 
    | | | |
    |---|---|---|
-   | <img src="visualizations/sample/next_piece_anim/sample_00_greedy.gif" width="320"/> | <img src="visualizations/sample/next_piece_anim/sample_02_greedy.gif" width="320"/> | <img src="visualizations/sample/next_piece_anim/sample_01_greedy.gif" width="320"/> |
-   | K=7, 6/6 valid picks | K=6, 5/5 valid picks | K=10, 9/9 valid picks |
+   | <img src="visualizations/sample/superpart_solve/solve_01.gif" width="320"/> | <img src="visualizations/sample/superpart_solve/solve_03.gif" width="320"/> | <img src="visualizations/sample/superpart_solve/solve_00.gif" width="320"/> |
+   | K=10, 9/9 | K=10, 9/9 | K=7, 6/6 |
 
    See **[JIGSAW_README.md](JIGSAW_README.md)** for architecture, training recipe, results, and references.
 

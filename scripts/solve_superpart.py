@@ -1,0 +1,289 @@
+"""Iterative puzzle solver using super-part autoregression.
+
+Pipeline for a single puzzle:
+    1. Encode all K pieces once with the pretrained adjacency encoder.
+    2. Place a starting piece at identity pose. super_part = that piece.
+    3. Loop K-1 times:
+         a. Union the placed pieces' polygons -> super_part polygon.
+         b. Sample N_p boundary points on the super_part by arc length.
+         c. Re-encode the super_part + remaining pieces as a new scene
+            (super_part at slot 0, remaining at slots 1..m).
+         d. Score (super_part vs. each remaining piece) via encoder embeddings.
+         e. Pick highest-scoring piece.
+         f. Geometric placement: match shared-edge points (nearest-neighbor
+            between the super_part's boundary and the picked piece's points),
+            Procrustes on matches -> rigid pose.
+         g. Append picked piece to super_part.
+
+Usage:
+    python -m scripts.solve_superpart --ckpt <v3_ckpt> --n 5
+"""
+
+import argparse
+from pathlib import Path
+
+import matplotlib.animation as anim
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from matplotlib.patches import Rectangle
+from shapely.geometry import Polygon, MultiPolygon
+from shapely.ops import unary_union
+
+from src.data.jigsaw_dataset import JigsawShardIterable, all_shards_in
+from src.models.jigsaw_ae import JigsawReassembler, compute_adjacency
+
+
+def sample_arclen(coords: np.ndarray, N: int) -> np.ndarray:
+    """Uniform arc-length sampling of N points along a closed polyline."""
+    closed = np.vstack([coords, coords[:1]])
+    diffs = np.diff(closed, axis=0)
+    seg_lens = np.sqrt((diffs ** 2).sum(axis=1))
+    cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total = cum[-1]
+    if total <= 0:
+        return np.tile(coords[0:1], (N, 1))
+    s = np.linspace(0.0, total, N, endpoint=False)
+    idx = np.clip(np.searchsorted(cum, s, side='right') - 1, 0, len(seg_lens) - 1)
+    frac = (s - cum[idx]) / np.maximum(seg_lens[idx], 1e-12)
+    return coords[idx % len(coords)] + frac[:, None] * diffs[idx]
+
+
+def polygon_from_points(pts: np.ndarray) -> Polygon:
+    """Build a shapely polygon from boundary-ordered points. Robust to noise."""
+    p = Polygon(pts)
+    if not p.is_valid:
+        p = p.buffer(0)
+    if isinstance(p, MultiPolygon):
+        p = max(p.geoms, key=lambda g: g.area)
+    return p
+
+
+def superpart_boundary(points_per_piece: list[np.ndarray], N: int) -> np.ndarray:
+    """Union piece polygons, extract outer boundary, resample to N arc-length points."""
+    polys = [polygon_from_points(p) for p in points_per_piece]
+    merged = unary_union(polys)
+    if isinstance(merged, MultiPolygon):
+        merged = max(merged.geoms, key=lambda g: g.area)
+    coords = np.array(merged.exterior.coords[:-1])
+    return sample_arclen(coords, N)
+
+
+def procrustes_se2(X: np.ndarray, Y: np.ndarray):
+    mu_x = X.mean(0); mu_y = Y.mean(0)
+    Xc = X - mu_x; Yc = Y - mu_y
+    H = Xc.T @ Yc
+    U, _, Vt = np.linalg.svd(H)
+    d = np.sign(np.linalg.det(Vt.T @ U.T))
+    R = Vt.T @ np.diag([1.0, d]) @ U.T
+    t = mu_y - R @ mu_x
+    return R, t
+
+
+def match_and_place(super_boundary: np.ndarray,
+                    piece_scattered: np.ndarray,
+                    threshold: float = 0.02):
+    """Find shared-edge matches via nearest-neighbor between super_boundary
+    and piece_scattered boundary points, then Procrustes-fit the piece onto
+    the super-part's frame.
+
+    Returns (R, t, placed_points) or None if no good match found.
+    """
+    # Distance matrix between super boundary and piece scattered points
+    D = np.sqrt(((super_boundary[:, None, :] - piece_scattered[None, :, :]) ** 2).sum(-1))
+    # Shared-edge candidates
+    s_idx, p_idx = np.where(D < threshold)
+    if len(s_idx) < 3:
+        # Fallback: pick top-K closest pairs (K = 8 by default)
+        flat = D.flatten()
+        K_match = min(8, len(flat))
+        best = np.argpartition(flat, K_match)[:K_match]
+        s_idx, p_idx = np.unravel_index(best, D.shape)
+
+    src = piece_scattered[p_idx]          # in piece's scattered frame
+    dst = super_boundary[s_idx]            # in super-part's (assembled) frame
+    R, t = procrustes_se2(src, dst)
+    placed = piece_scattered @ R.T + t
+    return R, t, placed
+
+
+@torch.no_grad()
+def encode_scene(model, scene_pts: np.ndarray, mask: np.ndarray, device,
+                 anchor_idx: int = -1):
+    """Encode a scene = (slot_count, N_p, 2) np array into per-piece embeddings."""
+    X = torch.from_numpy(scene_pts).float().unsqueeze(0).to(device)       # (1,K,Np,2)
+    m = torch.from_numpy(mask).bool().unsqueeze(0).to(device)              # (1,K)
+    return model.encode(X, m, anchor_idx=anchor_idx)[0]                    # (K, D)
+
+
+def solve_puzzle(model, X_np, Y_np, mask_np, device, K_max=10, N_p=128,
+                 start_slot: int | None = None):
+    """Iteratively place pieces using super-part scoring.
+
+    Returns:
+        placed_order    : list[int] — slot indices in placement order
+        placed_points   : list[np.ndarray] — final placed positions (N_p, 2) per piece
+        valid_neighbor  : list[bool] — did the ground-truth adjacency say this pair is adjacent?
+    """
+    K_real = int(mask_np.sum())
+    real_slots = [k for k in range(K_max) if mask_np[k]]
+
+    # Ground-truth adjacency for scoring the solver's choices
+    Y_t = torch.from_numpy(Y_np).float().unsqueeze(0)
+    m_t = torch.from_numpy(mask_np).bool().unsqueeze(0)
+    adj = compute_adjacency(Y_t.to(device), m_t.to(device))[0].cpu().numpy()
+
+    # Starting piece: placed at its true Y position (we need some reference frame)
+    if start_slot is None:
+        # Pick the piece with the most neighbors — a stable anchor
+        n_neighbors = [int(adj[k].sum()) for k in real_slots]
+        start_slot = real_slots[int(np.argmax(n_neighbors))]
+
+    placed_order = [start_slot]
+    placed_points = {start_slot: Y_np[start_slot].copy()}
+    remaining = [k for k in real_slots if k != start_slot]
+    valid_neighbor = []
+
+    for step in range(K_real - 1):
+        # Super-part boundary = outer boundary of union of placed pieces (in assembled frame)
+        sp_boundary = superpart_boundary(
+            [placed_points[k] for k in placed_order], N_p)
+
+        # Build scene: slot 0 = super-part, slots 1..m = remaining pieces (scattered)
+        scene = np.zeros((K_max, N_p, 2), dtype=np.float32)
+        scene_mask = np.zeros(K_max, dtype=bool)
+        scene[0] = sp_boundary; scene_mask[0] = True
+        for i, q in enumerate(remaining):
+            if 1 + i >= K_max:
+                break
+            scene[1 + i] = X_np[q]; scene_mask[1 + i] = True
+
+        # Encode scene, score super-part (slot 0) against each remaining (slot 1..m)
+        u = encode_scene(model, scene, scene_mask, device, anchor_idx=-1)  # (K_max, D)
+        u_n = torch.nn.functional.normalize(u, dim=-1)
+        scores = (u_n[0] @ u_n[1:1 + len(remaining)].T).cpu().numpy()      # (m,)
+        pick_i = int(np.argmax(scores))
+        pick_slot = remaining[pick_i]
+
+        # Geometric placement: match super-part boundary to picked piece's scattered pts
+        _, _, placed_pts = match_and_place(sp_boundary, X_np[pick_slot])
+        placed_points[pick_slot] = placed_pts
+        placed_order.append(pick_slot)
+
+        # Was this a valid neighbor of any already-placed piece?
+        is_valid = any(adj[pick_slot, p] for p in placed_order[:-1])
+        valid_neighbor.append(is_valid)
+
+        remaining.pop(pick_i)
+
+    return placed_order, placed_points, valid_neighbor
+
+
+def _draw_assembly_cells(ax, placed_points, placed_order, K, bbox, title):
+    cmap = plt.get_cmap('tab10')
+    (x0, x1), (y0, y1) = bbox
+    ax.set_xlim(x0, x1); ax.set_ylim(y0, y1)
+    ax.set_aspect('equal'); ax.set_xticks([]); ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_edgecolor('lightgray')
+    for slot in placed_order:
+        if slot not in placed_points: continue
+        col = cmap(slot % 10); pts = placed_points[slot]
+        ax.scatter(pts[:, 0], pts[:, 1], s=10, color=col, alpha=0.9)
+        c = pts.mean(0)
+        ax.text(c[0], c[1], str(slot), fontsize=10, ha='center', va='center',
+                color='white', fontweight='bold',
+                bbox=dict(boxstyle='circle,pad=0.1', fc=col, ec='black', lw=0.4))
+    ax.set_title(title, fontsize=10)
+
+
+def _bbox(points, pad=0.03):
+    mn, mx = points.min(0), points.max(0)
+    c = (mn + mx) / 2
+    half = (mx - mn).max() / 2 + pad
+    return (c[0] - half, c[0] + half), (c[1] - half, c[1] + half)
+
+
+def animate_solution(X_np, Y_np, mask_np, placed_order, placed_points,
+                     valid_neighbor, out_path):
+    K = int(mask_np.sum())
+    real_Y = np.concatenate([Y_np[k] for k in range(K) if mask_np[k]], axis=0)
+    bbox = _bbox(real_Y, pad=0.05)
+
+    fig = plt.figure(figsize=(12, 6))
+    gs = fig.add_gridspec(1, 2, wspace=0.1)
+    ax_build = fig.add_subplot(gs[0, 0])
+    ax_target = fig.add_subplot(gs[0, 1])
+
+    def frame(step):
+        ax_build.clear(); ax_target.clear()
+        n_placed = step + 1
+        pts_so_far = {k: placed_points[k] for k in placed_order[:n_placed]
+                      if k in placed_points}
+        tag = ''
+        if step >= 1:
+            tag = ' (valid)' if valid_neighbor[step - 1] else ' (not a neighbor)'
+        _draw_assembly_cells(ax_build, pts_so_far, placed_order[:n_placed], K,
+                             bbox, f"solver placed {n_placed}/{K}{tag}")
+        # target
+        gt = {k: Y_np[k] for k in range(K) if mask_np[k]}
+        _draw_assembly_cells(ax_target, gt, list(gt.keys()), K, bbox,
+                             'target (complete)')
+
+    ani = anim.FuncAnimation(fig, frame, frames=len(placed_order), interval=1300)
+    ani.save(out_path, writer=anim.PillowWriter(fps=1))
+    plt.close(fig)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--ckpt', required=True)
+    p.add_argument('--shard-dir', default='data/jigsaw_k4_10_1m')
+    p.add_argument('--n', type=int, default=5)
+    p.add_argument('--out', default='visualizations/sample/superpart_solve')
+    p.add_argument('--d-model', type=int, default=256)
+    p.add_argument('--heads', type=int, default=8)
+    p.add_argument('--layers-piece', type=int, default=4)
+    p.add_argument('--layers-cross', type=int, default=10)
+    p.add_argument('--pool', type=str, default='attn')
+    p.add_argument('--n-registers', type=int, default=4)
+    p.add_argument('--k-max', type=int, default=10)
+    args = p.parse_args()
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    model = JigsawReassembler(
+        D=args.d_model, H=args.heads, K_max=args.k_max,
+        L_piece=args.layers_piece, L_cross=args.layers_cross,
+        pool=args.pool, n_registers=args.n_registers,
+    ).to(device)
+    state = torch.load(args.ckpt, map_location=device, weights_only=True)
+    model.load_state_dict(state['model'])
+    model.train()  # keep _sa_block path (dropout=0)
+    print(f'loaded {args.ckpt} (step {state.get("step", "?")})')
+
+    shards = all_shards_in(args.shard_dir)[-1:]
+    ds = JigsawShardIterable(shards, shuffle=False, seed=1, loop=False,
+                              scatter_slot0=True, shuffle_slots=True)
+    it = iter(ds)
+
+    out_dir = Path(args.out); out_dir.mkdir(parents=True, exist_ok=True)
+    total_valid = 0; total_steps = 0
+    for s_i in range(args.n):
+        X, Y, mask = next(it)
+        X_np = X.numpy(); Y_np = Y.numpy(); mask_np = mask.numpy()
+        order, placed_pts, valid = solve_puzzle(model, X_np, Y_np, mask_np,
+                                                 device)
+        K_real = int(mask_np.sum())
+        n_valid = sum(valid)
+        total_valid += n_valid; total_steps += (K_real - 1)
+        out_path = out_dir / f'solve_{s_i:02d}.gif'
+        animate_solution(X_np, Y_np, mask_np, order, placed_pts, valid, out_path)
+        print(f'  sample {s_i}: K={K_real}  valid-neighbor picks: '
+              f'{n_valid}/{K_real - 1}  -> {out_path.name}')
+
+    print(f'\noverall: {total_valid}/{total_steps} = '
+          f'{total_valid/max(1,total_steps):.2%} valid-neighbor picks')
+
+
+if __name__ == '__main__':
+    main()

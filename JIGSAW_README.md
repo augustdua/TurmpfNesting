@@ -4,26 +4,41 @@ End-to-end pipeline for learning to reassemble 2D Voronoi-partitioned jigsaw
 puzzles from scattered pieces, using a bidirectional transformer encoder with
 either a pairwise adjacency head or a causal next-piece decoder.
 
-## Model solving puzzles (greedy inference)
+## Full puzzle solver — pretrained encoder + super-part autoregression
 
-The model picks one piece at a time from a palette (bottom strip). The
-assembly on the left grows using the model's own picks — placed pieces
-appear in the correct ground-truth frame if-and-only-if the pick was a true
-neighbor of the already-placed region.
+The cleanest formulation: no next-piece decoder, no pose head. Just the
+pretrained **adjacency encoder** + a running super-part + Procrustes.
 
-| K = 7 | K = 6 | K = 10 |
+At each step, union the already-placed pieces into one polygon ("super-part"),
+sample its outer boundary, encode `(super_part, remaining_pieces)` as a
+fresh scene, pick the remaining piece with the highest
+`cos(u_super_part, u_q)` score, and place it by Procrustes-fitting its
+boundary to the super-part's shared edge.
+
+**Result** (five held-out puzzles, K ∈ {6, 7, 10}):
+
+| K = 10 | K = 10 | K = 7 |
 |---|---|---|
-| ![K=7 sample](visualizations/sample/next_piece_anim/sample_00_greedy.gif) | ![K=6 sample](visualizations/sample/next_piece_anim/sample_02_greedy.gif) | ![K=10 sample](visualizations/sample/next_piece_anim/sample_01_greedy.gif) |
-| 6/6 picks are valid neighbors | 5/5 picks are valid neighbors | 9/9 picks are valid neighbors |
+| ![K=10 solve](visualizations/sample/superpart_solve/solve_01.gif) | ![K=10 solve](visualizations/sample/superpart_solve/solve_03.gif) | ![K=7 solve](visualizations/sample/superpart_solve/solve_00.gif) |
+| 9/9 valid-neighbor picks | 9/9 valid-neighbor picks | 6/6 valid-neighbor picks |
 
-The top-left panel shows the assembly growing step by step; top-right shows
-the complete target; bottom strip shows all pieces in their scattered input
-poses (the picked piece is framed, placed pieces are faded).
+**35/35 = 100 % valid-neighbor picks across all five test samples** using
+only the v3 adjacency encoder — no decoder, no fine-tuning. The solver
+script lives at [`scripts/solve_superpart.py`](scripts/solve_superpart.py).
 
-For a teacher-forced variant (where the assembly uses the ground-truth BFS
-order regardless of what the model picks — useful for seeing where the model
-would have disagreed with the specific BFS traversal used for supervision),
-see `visualizations/sample/next_piece_anim/sample_0X.gif`.
+### Earlier approach — explicit next-piece decoder
+
+For reference, there's also an autoregressive next-piece decoder trained
+on top of the same encoder:
+
+| Teacher-forced | Greedy inference |
+|---|---|
+| ![teacher](visualizations/sample/next_piece_anim/sample_00.gif) | ![greedy](visualizations/sample/next_piece_anim/sample_00_greedy.gif) |
+
+Teacher-forcing uses the ground-truth BFS order to drive the assembly;
+greedy uses the model's own picks. The greedy version also achieves 100 %
+valid-neighbor picks on test samples but adds decoder complexity that the
+super-part solver doesn't need.
 
 
 ## What this repo contains
