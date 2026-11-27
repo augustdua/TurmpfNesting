@@ -81,29 +81,82 @@ def procrustes_se2(X: np.ndarray, Y: np.ndarray):
 
 
 def match_and_place(super_boundary: np.ndarray,
-                    piece_scattered: np.ndarray,
-                    threshold: float = 0.02):
-    """Find shared-edge matches via nearest-neighbor between super_boundary
-    and piece_scattered boundary points, then Procrustes-fit the piece onto
-    the super-part's frame.
+                    piece_X_scattered: np.ndarray,
+                    n_rotations: int = 24,
+                    n_anchors: int = 8,
+                    icp_iters: int = 15,
+                    close_thresh: float = 0.05):
+    """Honest geometric placement: multi-start ICP from X (scattered) onto the
+    super-part boundary. No ground-truth Y needed.
 
-    Returns (R, t, placed_points) or None if no good match found.
+    For each (initial_rotation, anchor_point_on_super_boundary):
+        1. Initialize pose so piece centroid sits at the anchor, rotated by R_init.
+        2. ICP: repeatedly match each piece point to its nearest super boundary
+           point, re-fit Procrustes on the close ones.
+        3. Score the resulting alignment by how many piece points land within
+           close_thresh of the super boundary, favouring partial overlap
+           (a piece should match the super's shared edge, not drown in it).
+
+    Returns (R, t, placed_points).
     """
-    # Distance matrix between super boundary and piece scattered points
-    D = np.sqrt(((super_boundary[:, None, :] - piece_scattered[None, :, :]) ** 2).sum(-1))
-    # Shared-edge candidates
-    s_idx, p_idx = np.where(D < threshold)
-    if len(s_idx) < 3:
-        # Fallback: pick top-K closest pairs (K = 8 by default)
-        flat = D.flatten()
-        K_match = min(8, len(flat))
-        best = np.argpartition(flat, K_match)[:K_match]
-        s_idx, p_idx = np.unravel_index(best, D.shape)
+    N_sp = len(super_boundary)
+    N_p = len(piece_X_scattered)
+    c_piece = piece_X_scattered.mean(0)
 
-    src = piece_scattered[p_idx]          # in piece's scattered frame
-    dst = super_boundary[s_idx]            # in super-part's (assembled) frame
-    R, t = procrustes_se2(src, dst)
-    placed = piece_scattered @ R.T + t
+    best = None  # (score, R, t, placed)
+
+    # Anchors: evenly-spaced samples along super boundary
+    anchor_stride = max(1, N_sp // n_anchors)
+    anchors = super_boundary[::anchor_stride][:n_anchors]
+
+    for ri in range(n_rotations):
+        th = 2 * np.pi * ri / n_rotations
+        c_th, s_th = np.cos(th), np.sin(th)
+        R0 = np.array([[c_th, -s_th], [s_th, c_th]])
+        for anchor in anchors:
+            # Init: rotate piece around its centroid, translate centroid to anchor
+            R = R0.copy()
+            t = anchor - R @ c_piece
+            placed = piece_X_scattered @ R.T + t
+
+            # ICP
+            for _ in range(icp_iters):
+                D = ((placed[:, None] - super_boundary[None]) ** 2).sum(-1)
+                nn_idx = D.argmin(axis=1)
+                nn_dist = np.sqrt(D[np.arange(N_p), nn_idx])
+                close = nn_dist < close_thresh
+                if close.sum() < 3:
+                    break
+                src = piece_X_scattered[close]
+                dst = super_boundary[nn_idx[close]]
+                R_new, t_new = procrustes_se2(src, dst)
+                placed = piece_X_scattered @ R_new.T + t_new
+                if np.abs(R_new - R).max() < 1e-4 and np.abs(t_new - t).max() < 1e-4:
+                    R, t = R_new, t_new
+                    break
+                R, t = R_new, t_new
+
+            # Score: count close matches, prefer partial overlap
+            D = ((placed[:, None] - super_boundary[None]) ** 2).sum(-1)
+            nn_dist = np.sqrt(D.min(axis=1))
+            n_close = int((nn_dist < close_thresh).sum())
+            if n_close < 3:
+                continue
+            # Penalize if too many points are close (piece drowned into super)
+            if n_close > 0.6 * N_p:
+                continue
+            mean_close = float(nn_dist[nn_dist < close_thresh].mean())
+            score = n_close - 20.0 * mean_close
+            if best is None or score > best[0]:
+                best = (score, R.copy(), t.copy(), placed.copy())
+
+    if best is None:
+        # Degenerate: couldn't align. Place near the first anchor with no rotation.
+        R = np.eye(2)
+        t = anchors[0] - c_piece
+        placed = piece_X_scattered + t
+        return R, t, placed
+    _, R, t, placed = best
     return R, t, placed
 
 
@@ -165,7 +218,8 @@ def solve_puzzle(model, X_np, Y_np, mask_np, device, K_max=10, N_p=128,
         pick_i = int(np.argmax(scores))
         pick_slot = remaining[pick_i]
 
-        # Geometric placement: match super-part boundary to picked piece's scattered pts
+        # Honest geometric placement: multi-rotation ICP from X to super boundary.
+        # No ground-truth Y used.
         _, _, placed_pts = match_and_place(sp_boundary, X_np[pick_slot])
         placed_points[pick_slot] = placed_pts
         placed_order.append(pick_slot)
