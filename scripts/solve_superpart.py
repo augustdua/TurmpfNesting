@@ -32,6 +32,7 @@ from shapely.ops import unary_union
 
 from src.data.jigsaw_dataset import JigsawShardIterable, all_shards_in
 from src.models.jigsaw_ae import JigsawReassembler, compute_adjacency
+from src.models.placement import PlacementModel
 
 
 def sample_arclen(coords: np.ndarray, N: int) -> np.ndarray:
@@ -112,6 +113,133 @@ def align_edge_to_edge(piece_pts, piece_edge, super_edge, flip: bool):
     dst = np.stack([s0, s1])
     R, t = procrustes_se2(src, dst)
     placed = piece_pts @ R.T + t
+    return R, t, placed
+
+
+@torch.no_grad()
+def match_and_place_learned(place_model, super_boundary: np.ndarray,
+                            piece_X_scattered: np.ndarray, device: str,
+                            top_k: int = 20, logit_thresh: float = 0.0):
+    """Use the trained placement model to predict correspondences, then
+    Procrustes on the top-K most-confident matches.
+    """
+    sp = torch.from_numpy(super_boundary).float().unsqueeze(0).to(device)
+    pp = torch.from_numpy(piece_X_scattered).float().unsqueeze(0).to(device)
+    logits = place_model(sp, pp)[0].cpu().numpy()                          # (N_p, N_p)
+
+    # Pick top-K cells by logit, require logit > threshold
+    flat = logits.flatten()
+    valid = flat > logit_thresh
+    cand = np.argsort(-flat)                                               # descending
+    picks = [c for c in cand if valid[c]][:top_k]
+    if len(picks) < 3:
+        # fallback: take top 6 regardless of threshold
+        picks = cand[:6]
+    s_idx, p_idx = np.unravel_index(picks, logits.shape)
+
+    src = piece_X_scattered[p_idx]
+    dst = super_boundary[s_idx]
+    R, t = procrustes_se2(src, dst)
+    placed = piece_X_scattered @ R.T + t
+    return R, t, placed
+
+
+def match_and_place_brute(super_boundary: np.ndarray,
+                          piece_X_scattered: np.ndarray,
+                          window_sizes=(8, 14, 20, 28, 40),
+                          max_candidates: int = 60,
+                          overlap_frac_max: float = 0.35):
+    """Vectorized brute-force boundary search.
+
+    For each window size W, compute all residuals over
+    (super_start, piece_start, orientation) as a single batched Procrustes.
+    Pick the top-K lowest-residual candidates (cheap), then run shapely
+    overlap checks only on those candidates.
+
+    Takes ~1-2s per placement on a laptop vs. hours for the nested-loop version.
+    """
+    N_sp = len(super_boundary)
+    N_p = len(piece_X_scattered)
+    super_poly = polygon_from_points(super_boundary)
+    piece_area = polygon_from_points(piece_X_scattered).area
+
+    best = None  # (score, R, t, placed)
+
+    for W in window_sizes:
+        if W > min(N_sp, N_p) // 2:
+            continue
+        # Pre-slice all super windows at once: shape (N_sp, W, 2)
+        idx_sp = (np.arange(N_sp)[:, None] + np.arange(W)[None, :]) % N_sp
+        win_sp = super_boundary[idx_sp]                             # (N_sp, W, 2)
+
+        for reverse in (True, False):
+            # All piece windows: shape (N_p, W, 2)
+            if reverse:
+                idx_p = (np.arange(N_p)[:, None] - np.arange(W)[None, :]) % N_p
+            else:
+                idx_p = (np.arange(N_p)[:, None] + np.arange(W)[None, :]) % N_p
+            win_p = piece_X_scattered[idx_p]                        # (N_p, W, 2)
+
+            # Centre each window (per-window mean subtraction)
+            mu_sp = win_sp.mean(axis=1, keepdims=True)              # (N_sp, 1, 2)
+            mu_p = win_p.mean(axis=1, keepdims=True)                # (N_p, 1, 2)
+            sp_c = win_sp - mu_sp                                    # (N_sp, W, 2)
+            p_c = win_p - mu_p                                       # (N_p, W, 2)
+
+            # H[i_sp, i_p] = sp_c[i_sp].T @ p_c[i_p]  (actually piece→super)
+            # Procrustes maps piece_centred → super_centred.
+            # H_{ab}[i_sp, i_p] = sum_k piece_c[i_p, k, a] * super_c[i_sp, k, b]
+            H = np.einsum('qka,skb->sqab', p_c, sp_c)                # (N_sp, N_p, 2, 2)
+
+            # Batched SVD on (N_sp, N_p, 2, 2)
+            U, _, Vt = np.linalg.svd(H.reshape(-1, 2, 2))
+            # Fix handedness (no reflection)
+            d = np.sign(np.linalg.det(np.einsum('nij,njk->nik',
+                                                Vt.transpose(0, 2, 1),
+                                                U.transpose(0, 2, 1))))
+            D = np.zeros((d.shape[0], 2, 2), dtype=d.dtype)
+            D[:, 0, 0] = 1.0; D[:, 1, 1] = d
+            R_all = np.einsum('nij,njk,nkl->nil', Vt.transpose(0, 2, 1), D,
+                              U.transpose(0, 2, 1))                  # (N_sp*N_p, 2, 2)
+            R_all = R_all.reshape(N_sp, N_p, 2, 2)
+
+            # t[i_sp, i_p] = mu_sp[i_sp] - R[i_sp,i_p] @ mu_p[i_p]
+            mu_sp_f = mu_sp[:, 0, :]                                 # (N_sp, 2)
+            mu_p_f = mu_p[:, 0, :]                                   # (N_p, 2)
+            Rp = np.einsum('sqij,qj->sqi', R_all, mu_p_f)            # (N_sp, N_p, 2)
+            t_all = mu_sp_f[:, None, :] - Rp                         # (N_sp, N_p, 2)
+
+            # Residual: ||R @ win_p + t - win_sp||^2 summed over W points
+            aligned = np.einsum('sqij,qkj->sqki', R_all, win_p)      # (N_sp, N_p, W, 2)
+            aligned = aligned + t_all[:, :, None, :]
+            diff = aligned - win_sp[:, None, :, :]                   # (N_sp, N_p, W, 2)
+            resid = (diff ** 2).sum(axis=(2, 3)) / W                 # (N_sp, N_p)
+
+            # Pick top-K lowest-residual candidates for shapely check
+            flat = resid.reshape(-1)
+            n_pick = min(max_candidates, flat.size)
+            cand_idx = np.argpartition(flat, n_pick - 1)[:n_pick]
+
+            for ci in cand_idx:
+                r = float(flat[ci])
+                if r > 0.005:
+                    continue
+                i_sp, i_p = np.unravel_index(ci, resid.shape)
+                R = R_all[i_sp, i_p]; t = t_all[i_sp, i_p]
+                placed = piece_X_scattered @ R.T + t
+                placed_poly = polygon_from_points(placed)
+                if placed_poly.is_empty:
+                    continue
+                overlap = placed_poly.intersection(super_poly).area / max(piece_area, 1e-9)
+                if overlap > overlap_frac_max:
+                    continue
+                score = r + 0.5 * overlap
+                if best is None or score < best[0]:
+                    best = (score, R.copy(), t.copy(), placed.copy())
+
+    if best is None:
+        return match_and_place_segment(super_boundary, piece_X_scattered)
+    _, R, t, placed = best
     return R, t, placed
 
 
@@ -262,7 +390,7 @@ def encode_scene(model, scene_pts: np.ndarray, mask: np.ndarray, device,
 
 
 def solve_puzzle(model, X_np, Y_np, mask_np, device, K_max=10, N_p=128,
-                 start_slot: int | None = None):
+                 start_slot: int | None = None, place_model=None):
     """Iteratively place pieces using super-part scoring.
 
     Returns:
@@ -310,9 +438,14 @@ def solve_puzzle(model, X_np, Y_np, mask_np, device, K_max=10, N_p=128,
         pick_i = int(np.argmax(scores))
         pick_slot = remaining[pick_i]
 
-        # Honest geometric placement: segment-length matching on recovered
-        # polygon vertices (shapely.simplify → edge lengths → aligned edges).
-        _, _, placed_pts = match_and_place_segment(sp_boundary, X_np[pick_slot])
+        # Placement: use trained correspondence model if available, else
+        # fall back to segment-length matching.
+        if place_model is not None:
+            _, _, placed_pts = match_and_place_learned(
+                place_model, sp_boundary, X_np[pick_slot], device)
+        else:
+            _, _, placed_pts = match_and_place_segment(
+                sp_boundary, X_np[pick_slot])
         placed_points[pick_slot] = placed_pts
         placed_order.append(pick_slot)
 
@@ -394,6 +527,11 @@ def main():
     p.add_argument('--pool', type=str, default='attn')
     p.add_argument('--n-registers', type=int, default=4)
     p.add_argument('--k-max', type=int, default=10)
+    p.add_argument('--place-ckpt', type=str, default='',
+                   help='Optional: trained placement model checkpoint.')
+    p.add_argument('--place-d-model', type=int, default=192)
+    p.add_argument('--place-heads', type=int, default=8)
+    p.add_argument('--place-layers', type=int, default=6)
     args = p.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -407,6 +545,17 @@ def main():
     model.train()  # keep _sa_block path (dropout=0)
     print(f'loaded {args.ckpt} (step {state.get("step", "?")})')
 
+    place_model = None
+    if args.place_ckpt:
+        place_model = PlacementModel(
+            D=args.place_d_model, H=args.place_heads,
+            L_blocks=args.place_layers,
+        ).to(device)
+        ps = torch.load(args.place_ckpt, map_location=device, weights_only=True)
+        place_model.load_state_dict(ps['model'])
+        place_model.train()  # keep _sa_block path
+        print(f'loaded placement model {args.place_ckpt} (step {ps.get("step", "?")})')
+
     shards = all_shards_in(args.shard_dir)[-1:]
     ds = JigsawShardIterable(shards, shuffle=False, seed=1, loop=False,
                               scatter_slot0=True, shuffle_slots=True)
@@ -418,7 +567,7 @@ def main():
         X, Y, mask = next(it)
         X_np = X.numpy(); Y_np = Y.numpy(); mask_np = mask.numpy()
         order, placed_pts, valid = solve_puzzle(model, X_np, Y_np, mask_np,
-                                                 device)
+                                                 device, place_model=place_model)
         K_real = int(mask_np.sum())
         n_valid = sum(valid)
         total_valid += n_valid; total_steps += (K_real - 1)

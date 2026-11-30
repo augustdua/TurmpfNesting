@@ -114,8 +114,10 @@ def _build_train_cmd(
         module = "scripts.train_jigsaw"
     elif task == "next":
         module = "scripts.train_next_piece"
+    elif task == "place":
+        module = "scripts.train_placement"
     else:
-        raise ValueError(f"unknown task={task!r} (expected 'adj' | 'pose' | 'next')")
+        raise ValueError(f"unknown task={task!r} (expected 'adj' | 'pose' | 'next' | 'place')")
 
     cmd = [
         "python", "-u", "-m", module,
@@ -130,6 +132,15 @@ def _build_train_cmd(
         "--num-workers", str(workers),
         "--ckpt-dir", ckpt_dir,
     ]
+    if task == "place":
+        # Dedicated correspondence model; no pretrained trunk.
+        cmd += [
+            "--d-model", str(d_model),
+            "--heads", str(heads),
+            "--layers", str(layers_cross),    # reuse layers_cross arg for block count
+            "--temperature", str(temperature),
+        ]
+        return cmd
     cmd += [
         "--d-model", str(d_model),
         "--heads", str(heads),

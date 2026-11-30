@@ -78,6 +78,47 @@ class JigsawReassembler(nn.Module):
             nn.Linear(128, 4),
         )
 
+    def encode_per_point(self, X: torch.Tensor, piece_mask: torch.Tensor,
+                         anchor_idx: int = -1) -> torch.Tensor:
+        """Run the trunk and return per-point features right before pooling.
+
+        Returns Zc_points: (B, K_max, N_p, D) — each boundary point's feature
+        after the cross-piece attention stack. Registers and the [SUM] token
+        (if any) are dropped. Suitable for correspondence prediction.
+        """
+        B, Kmax, Np, _ = X.shape
+        h = self.in_proj(self.pe(X))                                         # (B,K,Np,D)
+
+        if self.pool == 'sum':
+            s = self.sum_tok.expand(B, Kmax, 1, -1)
+            H0 = torch.cat([s, h], dim=2)
+        else:
+            H0 = h
+        T = H0.shape[2]
+
+        if anchor_idx is not None and anchor_idx >= 0:
+            is_anchor_k = torch.zeros(Kmax, device=X.device, dtype=H0.dtype)
+            is_anchor_k[anchor_idx] = 1.0
+            H0 = H0 + is_anchor_k.view(1, Kmax, 1, 1) * self.anchor_emb
+
+        Hp = self.per_piece(H0.reshape(B * Kmax, T, -1)).reshape(B, Kmax, T, -1)
+
+        Z0 = Hp.reshape(B, Kmax * T, -1)
+        tok = piece_mask.repeat_interleave(T, dim=1)
+        if self.n_registers > 0:
+            regs = self.registers.expand(B, -1, -1)
+            Z0 = torch.cat([Z0, regs], dim=1)
+            reg_valid = torch.ones(B, self.n_registers, dtype=torch.bool,
+                                   device=X.device)
+            tok = torch.cat([tok, reg_valid], dim=1)
+        Zc = self.cross(Z0, key_padding_mask=~tok)
+        Zc_pieces = Zc[:, :Kmax * T, :].reshape(B, Kmax, T, -1)
+
+        if self.pool == 'sum':
+            # Drop the [SUM] token at position 0, keep per-point features
+            return Zc_pieces[:, :, 1:, :]                                    # (B,K,Np,D)
+        return Zc_pieces                                                     # (B,K,Np,D)
+
     def encode(self, X: torch.Tensor, piece_mask: torch.Tensor,
                anchor_idx: int = 0) -> torch.Tensor:
         """Run the trunk, return per-piece summary embeddings u: (B, K_max, D)."""
