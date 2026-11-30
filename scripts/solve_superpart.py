@@ -80,7 +80,99 @@ def procrustes_se2(X: np.ndarray, Y: np.ndarray):
     return R, t
 
 
-def match_and_place(super_boundary: np.ndarray,
+def polygon_vertices(pts: np.ndarray, tol: float = 0.005) -> np.ndarray:
+    """Recover polygon vertices from sampled boundary points via Douglas-Peucker
+    (shapely's simplify). Returns (V, 2) array of vertex coordinates in order."""
+    poly = polygon_from_points(pts)
+    simp = poly.simplify(tol, preserve_topology=True)
+    if isinstance(simp, MultiPolygon):
+        simp = max(simp.geoms, key=lambda g: g.area)
+    return np.asarray(simp.exterior.coords[:-1])
+
+
+def polygon_edges(vertices: np.ndarray):
+    """Return list of (start_vertex, end_vertex, length) for each polygon edge."""
+    V = len(vertices)
+    return [(vertices[i], vertices[(i + 1) % V],
+             float(np.linalg.norm(vertices[(i + 1) % V] - vertices[i])))
+            for i in range(V)]
+
+
+def align_edge_to_edge(piece_pts, piece_edge, super_edge, flip: bool):
+    """Compute the rigid transform that maps piece_edge onto super_edge.
+
+    Given two 2D line segments (p0, p1) and (s0, s1), with optional flip,
+    returns (R, t, placed_points) so that:
+        R @ p0 + t = s0, R @ p1 + t = s1   (or swapped if flip)
+    """
+    p0, p1 = piece_edge
+    s0, s1 = (super_edge[1], super_edge[0]) if flip else super_edge
+
+    src = np.stack([p0, p1])
+    dst = np.stack([s0, s1])
+    R, t = procrustes_se2(src, dst)
+    placed = piece_pts @ R.T + t
+    return R, t, placed
+
+
+def match_and_place_segment(super_boundary: np.ndarray,
+                            piece_X_scattered: np.ndarray,
+                            length_tol: float = 0.03,
+                            simplify_tol: float = 0.01):
+    """Segment-length matching for straight-edge polygons (the right algorithm
+    for Voronoi).
+
+    1. Recover polygon VERTICES via Douglas-Peucker (shapely.simplify).
+    2. Enumerate (super_edge, piece_edge) pairs with similar length.
+    3. For each candidate, try both flip orientations and compute the rigid
+       transform that aligns the two segments exactly.
+    4. Score by the shapely area overlap (good fit = placed piece sits adjacent
+       to super_part, not inside it) and pick the best alignment.
+
+    Returns (R, t, placed_points).
+    """
+    from shapely.affinity import rotate as shp_rotate, translate as shp_translate
+
+    super_V = polygon_vertices(super_boundary, tol=simplify_tol)
+    piece_V = polygon_vertices(piece_X_scattered, tol=simplify_tol)
+    super_E = polygon_edges(super_V)
+    piece_E = polygon_edges(piece_V)
+
+    super_poly = polygon_from_points(super_boundary)
+    piece_area = polygon_from_points(piece_X_scattered).area
+
+    best = None
+    for s_i, (s0, s1, s_len) in enumerate(super_E):
+        for p_i, (p0, p1, p_len) in enumerate(piece_E):
+            if abs(s_len - p_len) > length_tol:
+                continue
+            for flip in (False, True):
+                R, t, placed = align_edge_to_edge(
+                    piece_X_scattered, (p0, p1), (s0, s1), flip)
+
+                placed_poly = polygon_from_points(placed)
+                if placed_poly.is_empty:
+                    continue
+
+                # Good placement = placed piece shares an edge with super but
+                # doesn't overlap it (adjacent, not interpenetrating).
+                overlap_area = placed_poly.intersection(super_poly).area
+                outside_area = placed_poly.difference(super_poly).area
+                if outside_area < 0.1 * piece_area:
+                    continue
+                # Score: minimize interior overlap, maximize boundary adjacency
+                score = -overlap_area / piece_area
+                if best is None or score > best[0]:
+                    best = (score, R.copy(), t.copy(), placed.copy())
+
+    if best is None:
+        # No viable alignment — fall back to ICP so the animation keeps going.
+        return match_and_place_icp(super_boundary, piece_X_scattered)
+    _, R, t, placed = best
+    return R, t, placed
+
+
+def match_and_place_icp(super_boundary: np.ndarray,
                     piece_X_scattered: np.ndarray,
                     n_rotations: int = 24,
                     n_anchors: int = 8,
@@ -218,9 +310,9 @@ def solve_puzzle(model, X_np, Y_np, mask_np, device, K_max=10, N_p=128,
         pick_i = int(np.argmax(scores))
         pick_slot = remaining[pick_i]
 
-        # Honest geometric placement: multi-rotation ICP from X to super boundary.
-        # No ground-truth Y used.
-        _, _, placed_pts = match_and_place(sp_boundary, X_np[pick_slot])
+        # Honest geometric placement: segment-length matching on recovered
+        # polygon vertices (shapely.simplify → edge lengths → aligned edges).
+        _, _, placed_pts = match_and_place_segment(sp_boundary, X_np[pick_slot])
         placed_points[pick_slot] = placed_pts
         placed_order.append(pick_slot)
 
