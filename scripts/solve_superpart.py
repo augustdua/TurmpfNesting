@@ -119,27 +119,67 @@ def align_edge_to_edge(piece_pts, piece_edge, super_edge, flip: bool):
 @torch.no_grad()
 def match_and_place_learned(place_model, super_boundary: np.ndarray,
                             piece_X_scattered: np.ndarray, device: str,
-                            top_k: int = 20, logit_thresh: float = 0.0):
-    """Use the trained placement model to predict correspondences, then
-    Procrustes on the top-K most-confident matches.
+                            logit_thresh: float = 2.0, n_ransac: int = 200,
+                            inlier_thresh: float = 0.025):
+    """Learned correspondence → mutual-NN filter → RANSAC → Procrustes.
+
+    Standard point-cloud registration pipeline:
+    1. Model predicts correspondence logits (N_sp, N_p).
+    2. Keep cells where (i, j) are mutual nearest neighbors (i is j's best
+       super-side match AND j is i's best piece-side match) AND logit > thresh.
+    3. RANSAC: repeatedly sample 2 pairs, fit rigid transform, count inliers
+       (placed piece points within inlier_thresh of super-part boundary).
+    4. Re-fit final Procrustes on the best inlier set.
     """
     sp = torch.from_numpy(super_boundary).float().unsqueeze(0).to(device)
     pp = torch.from_numpy(piece_X_scattered).float().unsqueeze(0).to(device)
-    logits = place_model(sp, pp)[0].cpu().numpy()                          # (N_p, N_p)
+    logits = place_model(sp, pp)[0].cpu().numpy()                          # (N_sp, N_p)
 
-    # Pick top-K cells by logit, require logit > threshold
-    flat = logits.flatten()
-    valid = flat > logit_thresh
-    cand = np.argsort(-flat)                                               # descending
-    picks = [c for c in cand if valid[c]][:top_k]
-    if len(picks) < 3:
-        # fallback: take top 6 regardless of threshold
-        picks = cand[:6]
-    s_idx, p_idx = np.unravel_index(picks, logits.shape)
+    # Mutual NN: i's best j AND j's best i
+    row_argmax = logits.argmax(axis=1)                                     # (N_sp,) best piece per super
+    col_argmax = logits.argmax(axis=0)                                     # (N_p,) best super per piece
+    mutual = []
+    for i in range(logits.shape[0]):
+        j = int(row_argmax[i])
+        if int(col_argmax[j]) == i and logits[i, j] > logit_thresh:
+            mutual.append((i, j, float(logits[i, j])))
 
-    src = piece_X_scattered[p_idx]
-    dst = super_boundary[s_idx]
-    R, t = procrustes_se2(src, dst)
+    # Fallback if too few mutual matches
+    if len(mutual) < 3:
+        # Take the top-10 cells by raw logit (any filter) as hopeful candidates
+        flat = logits.flatten()
+        cand = np.argsort(-flat)[:10]
+        s_idx, p_idx = np.unravel_index(cand, logits.shape)
+        mutual = [(int(s_idx[k]), int(p_idx[k]), float(flat[cand[k]]))
+                  for k in range(len(cand))]
+
+    s_idx = np.array([m[0] for m in mutual])
+    p_idx = np.array([m[1] for m in mutual])
+    src = piece_X_scattered[p_idx]                                         # (M, 2)
+    dst = super_boundary[s_idx]                                            # (M, 2)
+    M = len(mutual)
+
+    # RANSAC
+    rng = np.random.default_rng(0)
+    best_inliers = None
+    best_R, best_t = np.eye(2), np.zeros(2)
+    for _ in range(n_ransac):
+        if M < 2:
+            break
+        a, b = rng.choice(M, size=2, replace=False)
+        R, t = procrustes_se2(src[[a, b]], dst[[a, b]])
+        # Apply to ALL mutual pairs; inliers = pairs within threshold
+        proj = src @ R.T + t
+        d = np.sqrt(((proj - dst) ** 2).sum(axis=1))
+        inliers = d < inlier_thresh
+        if best_inliers is None or inliers.sum() > best_inliers.sum():
+            best_inliers, best_R, best_t = inliers, R, t
+
+    # Re-fit Procrustes on the inlier set (if any)
+    if best_inliers is not None and best_inliers.sum() >= 2:
+        R, t = procrustes_se2(src[best_inliers], dst[best_inliers])
+    else:
+        R, t = best_R, best_t
     placed = piece_X_scattered @ R.T + t
     return R, t, placed
 
